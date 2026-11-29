@@ -530,6 +530,21 @@
 
     .expand-card-image { width: 100%; height: 100%; object-fit: cover; display: block; }
 
+    /* ===== ชั้นซูม/เลื่อนดูบัตร (ทำงานแยกจากการหมุนบัตร) ===== */
+    .expand-zoom-layer {
+      position: absolute;
+      inset: 0;
+      display: flex; justify-content: center; align-items: center;
+      transform-origin: 50% 50%;
+      touch-action: none;
+      -webkit-user-select: none; user-select: none;
+      -webkit-touch-callout: none;
+    }
+    .expand-zoom-layer.is-animating { transition: transform 0.28s cubic-bezier(0.2, 0.7, 0.2, 1); }
+    .expand-zoom-layer.is-zoomed { cursor: grab; }
+    .expand-zoom-layer.is-zoomed:active { cursor: grabbing; }
+    .expand-zoom-layer img { pointer-events: none; -webkit-user-drag: none; }
+
     .reset-btn {
       position: absolute; bottom: 15px; right: 15px;
       width: 24px; height: 24px;
@@ -835,12 +850,14 @@
     </div>
 
     <div class="expand-card-container">
-      <div class="expand-card-inner" id="expandedCard" onclick="flipExpandedCard()">
-        <div class="expand-card-front">
-          <img src="" alt="Expanded Front" class="expand-card-image" id="expandedFrontImg">
-        </div>
-        <div class="expand-card-back">
-          <img src="" alt="Expanded Back" class="expand-card-image" id="expandedBackImg">
+      <div class="expand-zoom-layer" id="expandZoomLayer">
+        <div class="expand-card-inner" id="expandedCard">
+          <div class="expand-card-front">
+            <img src="" alt="Expanded Front" class="expand-card-image" id="expandedFrontImg" draggable="false">
+          </div>
+          <div class="expand-card-back">
+            <img src="" alt="Expanded Back" class="expand-card-image" id="expandedBackImg" draggable="false">
+          </div>
         </div>
       </div>
     </div>
@@ -1216,10 +1233,12 @@
       document.getElementById('expandedBackImg').src = backSrc || frontSrc;
       document.getElementById('expandModal').style.display = 'flex';
       document.getElementById('expandedCard').classList.remove('is-flipped');
+      expandZoomReset(false);
     }
 
     function closeExpandCard() {
       document.getElementById('expandModal').style.display = 'none';
+      expandZoomReset(false);
     }
 
     function flipExpandedCard() {
@@ -1265,6 +1284,189 @@
         location.reload();
       }
     }
+
+    /* ===== ซูม + เลื่อนดูบัตรตอนขยาย =====
+       - บีบสองนิ้ว (หรือกลิ้งเมาส์ / pinch บนทัชแพด) เพื่อซูมตรงจุดที่ต้องการ
+       - ลากเพื่อเลื่อนดูส่วนต่าง ๆ ตอนซูมอยู่
+       - แตะที่บัตรหรือกดปุ่มหมุน เพื่อพลิกบัตรได้ตามปกติ */
+    const expandZoom = (function () {
+      const MIN_SCALE = 1, MAX_SCALE = 3;
+      const container = document.querySelector('#expandModal .expand-card-container');
+      const modal = document.getElementById('expandModal');
+      const layer = document.getElementById('expandZoomLayer');
+      const card = document.getElementById('expandedCard');
+
+      let s = 1, dx = 0, dy = 0;
+      const pts = new Map();
+      let downInfo = null, pinch = null;
+      let animTimer = null;
+
+      const clampScale = v => Math.min(MAX_SCALE, Math.max(MIN_SCALE, v));
+
+      function toOffset(x, y) {
+        const r = container.getBoundingClientRect();
+        return { x: x - (r.left + r.width / 2), y: y - (r.top + r.height / 2) };
+      }
+
+      // เลื่อนได้จนขอบบัตรชนขอบจอ แล้วเลยออกไปได้อีกเล็กน้อย
+      // ด้านข้างเลยได้นิดเดียว ส่วนบน/ล่างเลยได้เท่าความสูงแถบปุ่มด้านบนบวกเพิ่มอีกเล็กน้อย
+      // เพื่อเลื่อนข้อความที่ขอบบัตรหนีออกจากปุ่ม/สถานะบาร์มาอ่านได้
+      // (บัตรถูกหมุน 90° จึงใช้ความสูง/กว้างสลับกัน)
+      const OVERSHOOT_X = 24;
+      const header = modal.querySelector('.expand-header');
+      function limits() {
+        const r = container.getBoundingClientRect();
+        const overshootY = 100;
+        return {
+          x: Math.max(0, (s * card.offsetHeight - r.width) / 2) + OVERSHOOT_X,
+          y: Math.max(0, (s * card.offsetWidth - r.height) / 2) + overshootY,
+          // เลื่อนบัตรขึ้นได้เพิ่มอีกประมาณ 1 ใน 3 ของจอ
+          yUp: Math.max(0, (s * card.offsetWidth - r.height) / 2) + overshootY + r.height / 3
+        };
+      }
+
+      function render() {
+        const zoomed = s > 1.01;
+        layer.style.transform = (s === 1 && dx === 0 && dy === 0) ? '' : `translate(${dx}px, ${dy}px) scale(${s})`;
+        layer.classList.toggle('is-zoomed', zoomed);
+      }
+
+      function apply(animate) {
+        if (s <= 1.001) { s = 1; dx = 0; dy = 0; }
+        const l = limits();
+        dx = Math.max(-l.x, Math.min(l.x, dx));
+        dy = Math.max(-l.yUp, Math.min(l.y, dy));
+        clearTimeout(animTimer);
+        if (animate) {
+          layer.classList.add('is-animating');
+          animTimer = setTimeout(() => layer.classList.remove('is-animating'), 320);
+        } else {
+          layer.classList.remove('is-animating');
+        }
+        render();
+      }
+
+      // ซูมโดยตรึงจุด p (พิกัดเทียบกึ่งกลางพื้นที่) ไว้ใต้นิ้วเดิม
+      function zoomAt(p, ns) {
+        dx = p.x - ns * (p.x - dx) / s;
+        dy = p.y - ns * (p.y - dy) / s;
+        s = ns;
+      }
+
+      function reset(animate) {
+        pts.clear(); pinch = null; downInfo = null;
+        s = 1; dx = 0; dy = 0;
+        if (animate) {
+          layer.classList.add('is-animating');
+          clearTimeout(animTimer);
+          animTimer = setTimeout(() => layer.classList.remove('is-animating'), 320);
+        } else {
+          layer.classList.remove('is-animating');
+        }
+        render();
+      }
+
+      function pinchPoints() {
+        const [a, b] = [...pts.values()];
+        return {
+          dist: Math.hypot(a.x - b.x, a.y - b.y) || 1,
+          mid: toOffset((a.x + b.x) / 2, (a.y + b.y) / 2)
+        };
+      }
+
+      function handleTap() {
+        flipExpandedCard();
+      }
+
+      layer.addEventListener('pointerdown', e => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        try { layer.setPointerCapture(e.pointerId); } catch (_) {}
+        pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        layer.classList.remove('is-animating');
+        if (pts.size === 1) {
+          downInfo = {
+            x: e.clientX, y: e.clientY, t: performance.now(),
+            dx, dy, moved: false,
+            onCard: !!e.target.closest('#expandedCard')
+          };
+        } else if (pts.size === 2) {
+          const pp = pinchPoints();
+          pinch = { dist: pp.dist, scale: s, mid: pp.mid, dx, dy };
+          if (downInfo) downInfo.moved = true;
+        }
+      });
+
+      layer.addEventListener('pointermove', e => {
+        if (!pts.has(e.pointerId)) return;
+        pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+        if (pts.size >= 2 && pinch) {
+          const pp = pinchPoints();
+          const ns = clampScale(pinch.scale * pp.dist / pinch.dist);
+          const r0x = (pinch.mid.x - pinch.dx) / pinch.scale;
+          const r0y = (pinch.mid.y - pinch.dy) / pinch.scale;
+          s = ns;
+          dx = pp.mid.x - ns * r0x;
+          dy = pp.mid.y - ns * r0y;
+          apply(false);
+        } else if (downInfo) {
+          const mx = e.clientX - downInfo.x, my = e.clientY - downInfo.y;
+          if (!downInfo.moved && Math.hypot(mx, my) > 8) downInfo.moved = true;
+          if (downInfo.moved && s > 1) {
+            dx = downInfo.dx + mx;
+            dy = downInfo.dy + my;
+            apply(false);
+          }
+        }
+      });
+
+      function endPointer(e) {
+        if (!pts.has(e.pointerId)) return;
+        pts.delete(e.pointerId);
+
+        if (pinch && pts.size < 2) {
+          pinch = null;
+          if (s < 1.05) s = 1;
+          // ยกนิ้วเดียวออกระหว่างบีบ: ให้นิ้วที่เหลือเลื่อนต่อได้โดยไม่กระโดด
+          if (pts.size === 1) {
+            const p = [...pts.values()][0];
+            downInfo = { x: p.x, y: p.y, t: 0, dx, dy, moved: true, onCard: false };
+          }
+          apply(s === 1);
+        }
+
+        if (pts.size === 0) {
+          const info = downInfo;
+          downInfo = null;
+          if (e.type === 'pointerup' && info && !info.moved && info.onCard &&
+              performance.now() - info.t < 500) {
+            handleTap();
+          }
+        }
+      }
+      layer.addEventListener('pointerup', endPointer);
+      layer.addEventListener('pointercancel', endPointer);
+
+      // เมาส์: กลิ้งล้อเพื่อซูม / ทัชแพด: pinch (ctrl + wheel)
+      layer.addEventListener('wheel', e => {
+        e.preventDefault();
+        const ns = clampScale(s * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.002)));
+        if (ns === s) return;
+        zoomAt(toOffset(e.clientX, e.clientY), ns);
+        apply(false);
+      }, { passive: false });
+
+      // กัน Safari ซูมทั้งหน้าเว็บตอนบีบนิ้ว
+      ['gesturestart', 'gesturechange', 'gestureend'].forEach(ev =>
+        modal.addEventListener(ev, e => e.preventDefault())
+      );
+
+      window.addEventListener('resize', () => { if (s > 1) apply(false); });
+
+      return { reset };
+    })();
+
+    function expandZoomReset(animate) { expandZoom.reset(!!animate); }
   </script>
 </body>
 </html>
